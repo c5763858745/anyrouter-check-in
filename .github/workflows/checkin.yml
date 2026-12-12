@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 60
     env:
       PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: '1'
     steps:
     - uses: actions/checkout@v6
 
@@ -63,9 +64,17 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-playwright-
 
-    - name: 安装 Playwright 浏览器
+    - name: 检查 Playwright 浏览器
+      id: playwright-browser
       run: |
-        uv run --frozen playwright install chromium --with-deps
+        $installed = uv run --frozen python -c "from pathlib import Path; from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print('true' if Path(p.chromium.executable_path).is_file() else 'false'); p.stop()"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        echo "installed=$installed" >> $env:GITHUB_OUTPUT
+
+    - name: 安装 Playwright 浏览器
+      if: steps.playwright-browser.outputs.installed != 'true'
+      run: |
+        uv run --frozen playwright install chromium
 
     - name: 恢复余额历史缓存
       uses: actions/cache@v5
