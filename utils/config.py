@@ -10,6 +10,34 @@ from typing import Dict, List, Literal
 
 
 @dataclass
+class RetryConfig:
+	"""每个账号的完整流程重试配置。"""
+
+	max_attempts: int = 3
+	retry_delay: int = 15
+
+	@classmethod
+	def load_from_env(cls) -> 'RetryConfig':
+		def read_int(name: str, default: int, minimum: int, maximum: int) -> int:
+			value = os.getenv(name, '').strip()
+			if not value:
+				return default
+			try:
+				parsed = int(value)
+				if minimum <= parsed <= maximum:
+					return parsed
+			except ValueError:
+				pass
+			print(f'[WARNING] {name} must be {minimum}..{maximum}; using {default}')
+			return default
+
+		return cls(
+			max_attempts=read_int('CHECKIN_MAX_ATTEMPTS', 3, 1, 5),
+			retry_delay=read_int('CHECKIN_RETRY_DELAY', 15, 0, 120),
+		)
+
+
+@dataclass
 class ProviderConfig:
 	"""Provider 配置"""
 

@@ -1,13 +1,23 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # UTC 时间；修改此 cron 可自定义周期。避开整点，默认每 6 小时执行。
+    - cron: '17 */6 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 手动触发与定时任务串行执行，避免同一账号同时登录、签到。
+concurrency:
+  group: anyrouter-checkin-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   checkin:
     runs-on: windows-2025
     environment: production
+    timeout-minutes: 60
     env:
       PYTHONIOENCODING: utf-8
     steps:
@@ -33,16 +43,14 @@ jobs:
           ${{ runner.os }}-uv-
 
     - name: 安装依赖
-      if: steps.uv-cache.outputs.cache-hit != 'true'
       run: |
-        echo "缓存未命中，开始安装项目依赖..."
-        uv sync
-        echo "✅ 环境初始化完成"
+        uv sync --frozen
 
     - name: 获取 Playwright 版本
       id: playwright-version
       run: |
-        $version = uv run python -c "import importlib.metadata; print(importlib.metadata.version('playwright'))"
+        $version = uv run --frozen python -c "import importlib.metadata; print(importlib.metadata.version('playwright'))"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         echo "version=$version" >> $env:GITHUB_OUTPUT
         echo "Playwright version: $version"
 
@@ -56,23 +64,23 @@ jobs:
           ${{ runner.os }}-playwright-
 
     - name: 安装 Playwright 浏览器
-      if: steps.playwright-cache.outputs.cache-hit != 'true'
       run: |
-        echo "缓存未命中，开始安装 Playwright 浏览器..."
-        uv run playwright install chromium --with-deps
+        uv run --frozen playwright install chromium --with-deps
 
     - name: 恢复余额历史缓存
       uses: actions/cache@v5
       with:
         path: balance_hash.txt
-        key: balance-hash-${{ github.sha }}
+        key: balance-hash-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          balance-hash-
+          balance-hash-${{ github.ref_name }}-
 
     - name: 执行签到
       env:
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
+        CHECKIN_MAX_ATTEMPTS: ${{ vars.CHECKIN_MAX_ATTEMPTS || '3' }}
+        CHECKIN_RETRY_DELAY: ${{ vars.CHECKIN_RETRY_DELAY || '15' }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}
         EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
@@ -91,7 +99,7 @@ jobs:
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
-        uv run checkin.py
+        uv run --frozen checkin.py
 
     - name: 执行结果
       if: always()

@@ -9,17 +9,23 @@ import json
 import os
 import sys
 from datetime import datetime
+from time import monotonic
 
 import httpx
 from dotenv import load_dotenv
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import AccountConfig, AppConfig, RetryConfig, load_accounts_config
+from utils.http import request_with_retry
 from utils.notify import notify
 
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+USER_AGENT = (
+	'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36'
+)
 
 
 def load_balance_hash():
@@ -53,9 +59,8 @@ def generate_balance_hash(balances):
 async def get_waf_cookies_with_playwright(
 	account_name: str, login_url: str, required_cookies: list[str]
 ) -> dict | None:
-	"""使用 Playwright 获取 WAF cookies（隐私模式）"""
+	"""等待目标站点的 WAF cookies 就绪，并确保浏览器在异常时也能关闭。"""
 	print(f'[PROCESSING] {account_name}: Starting browser to get WAF cookies...')
-
 	async with async_playwright() as p:
 		import tempfile
 
@@ -63,68 +68,48 @@ async def get_waf_cookies_with_playwright(
 			context = await p.chromium.launch_persistent_context(
 				user_data_dir=temp_dir,
 				headless=False,
-				user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+				user_agent=USER_AGENT,
 				viewport={'width': 1920, 'height': 1080},
-				args=[
-					'--disable-blink-features=AutomationControlled',
-					'--disable-dev-shm-usage',
-					'--disable-web-security',
-					'--disable-features=VizDisplayCompositor',
-					'--no-sandbox',
-				],
+				args=['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage', '--no-sandbox'],
 			)
-
-			page = await context.new_page()
-
 			try:
-				print(f'[PROCESSING] {account_name}: Access login page to get initial cookies...')
-
-				await page.goto(login_url, wait_until='networkidle')
-
+				page = await context.new_page()
 				try:
-					await page.wait_for_function('document.readyState === "complete"', timeout=5000)
-				except Exception:
-					await page.wait_for_timeout(3000)
+					# 长连接或统计请求可能让 networkidle 永远无法满足。
+					await page.goto(login_url, wait_until='domcontentloaded', timeout=30000)
+				except PlaywrightTimeoutError:
+					print(f'[WARNING] {account_name}: Navigation timed out, checking WAF cookies anyway')
 
-				cookies = await page.context.cookies()
-
-				waf_cookies = {}
-				for cookie in cookies:
-					cookie_name = cookie.get('name')
-					cookie_value = cookie.get('value')
-					if cookie_name in required_cookies and cookie_value is not None:
-						waf_cookies[cookie_name] = cookie_value
-
-				print(f'[INFO] {account_name}: Got {len(waf_cookies)} WAF cookies')
-
-				missing_cookies = [c for c in required_cookies if c not in waf_cookies]
-
-				if missing_cookies:
-					print(f'[FAILED] {account_name}: Missing WAF cookies: {missing_cookies}')
-					await context.close()
-					return None
-
-				print(f'[SUCCESS] {account_name}: Successfully got all WAF cookies')
-
-				await context.close()
-
-				return waf_cookies
-
+				deadline = monotonic() + 30
+				while True:
+					cookies = await context.cookies([login_url])
+					waf_cookies = {
+						c['name']: c['value'] for c in cookies if c['name'] in required_cookies and c['value']
+					}
+					missing = set(required_cookies) - waf_cookies.keys()
+					if not missing:
+						print(f'[SUCCESS] {account_name}: Got all {len(waf_cookies)} WAF cookies')
+						return waf_cookies
+					if monotonic() >= deadline:
+						print(f'[FAILED] {account_name}: Missing WAF cookies: {sorted(missing)}')
+						return None
+					await asyncio.sleep(1)
 			except Exception as e:
-				print(f'[FAILED] {account_name}: Error occurred while getting WAF cookies: {e}')
-				await context.close()
+				print(f'[FAILED] {account_name}: Unable to get WAF cookies ({type(e).__name__})')
 				return None
+			finally:
+				await context.close()
 
 
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
-		response = client.get(user_info_url, headers=headers, timeout=30)
+		response = request_with_retry(client, 'GET', user_info_url, headers=headers, timeout=30)
 
 		if response.status_code == 200:
 			data = response.json()
-			if data.get('success'):
-				user_data = data.get('data', {})
+			if isinstance(data, dict) and data.get('success') is True and isinstance(data.get('data'), dict):
+				user_data = data['data']
 				quota = round(user_data.get('quota', 0) / 500000, 2)
 				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
 				return {
@@ -166,19 +151,25 @@ def login_with_password(client, account_name: str, provider_config, account: Acc
 
 	login_url = f'{provider_config.domain}{provider_config.login_api_path}'
 	try:
-		response = client.post(
+		response = request_with_retry(
+			client,
+			'POST',
 			login_url,
 			params={'turnstile': ''},
 			json={'username': account.username, 'password': account.password},
 			timeout=30,
 		)
+		if response.status_code != 200:
+			print(f'[FAILED] {account_name}: Login request returned HTTP {response.status_code}')
+			return None
 		result = response.json()
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Login request failed - {str(e)[:50]}...')
 		return None
 
-	if not result.get('success'):
-		print(f'[FAILED] {account_name}: Login failed - HTTP {response.status_code} {result.get("message", "")}')
+	if not isinstance(result, dict) or result.get('success') is not True:
+		message = result.get('message', '') if isinstance(result, dict) else 'Invalid response format'
+		print(f'[FAILED] {account_name}: Login failed - HTTP {response.status_code} {message}')
 		return None
 
 	print(f'[SUCCESS] {account_name}: Login successful')
@@ -201,36 +192,31 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
 	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
-
+	response = request_with_retry(client, 'POST', sign_in_url, headers=checkin_headers, timeout=30)
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
-
-	if response.status_code == 200:
-		try:
-			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				# 检查是否是"已经签到过"的情况，这种情况也算成功
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
-					print(f'[SUCCESS] {account_name}: Already checked in today')
-					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
-				return False
-		except json.JSONDecodeError:
-			# 如果不是 JSON 响应，检查是否包含成功标识
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
-	else:
-		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+	try:
+		result = response.json()
+	except ValueError:
+		print(f'[FAILED] {account_name}: Check-in returned non-JSON response (HTTP {response.status_code})')
 		return False
+	if not isinstance(result, dict):
+		print(f'[FAILED] {account_name}: Invalid check-in response format')
+		return False
+
+	error_msg = str(result.get('msg') or result.get('message') or 'Unknown error')
+	# 部分站点使用 400/409 表示重复签到；只接受明确的业务消息。
+	already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
+	if response.status_code in {200, 400, 409} and any(k in error_msg.lower() for k in already_checked_keywords):
+		print(f'[SUCCESS] {account_name}: Already checked in today')
+		return True
+	if response.status_code == 200:
+		if result.get('success') is True or (
+			'success' not in result and (result.get('ret') == 1 or result.get('code') == 0)
+		):
+			print(f'[SUCCESS] {account_name}: Check-in successful!')
+			return True
+	print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code} {error_msg}')
+	return False
 
 
 def format_check_in_notification(detail: dict) -> str:
@@ -282,7 +268,7 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
-async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
+async def check_in_account_once(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
@@ -298,16 +284,15 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	if waf_cookies is None:
 		return False, None, None
 
-	client = httpx.Client(http2=True, timeout=30.0)
+	client = httpx.Client(http2=True, timeout=30.0, follow_redirects=True)
 
 	try:
 		client.cookies.update(waf_cookies)
 
 		headers = {
-			'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+			'User-Agent': USER_AGENT,
 			'Accept': 'application/json, text/plain, */*',
 			'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-			'Accept-Encoding': 'gzip, deflate, br, zstd',
 			'Referer': provider_config.domain,
 			'Origin': provider_config.domain,
 			'Connection': 'keep-alive',
@@ -315,6 +300,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			'Sec-Fetch-Mode': 'cors',
 			'Sec-Fetch-Site': 'same-origin',
 		}
+		# 登录与后续 API 必须使用相同的浏览器请求头。
+		client.headers.update(headers)
 
 		auth_headers = login_with_password(client, account_name, provider_config, account)
 		if auth_headers is None:
@@ -334,16 +321,39 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			user_info_after = get_user_info(client, headers, user_info_url)
 			return success, user_info_before, user_info_after
 		else:
-			print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
-			# 自动签到的情况，再次获取用户信息
 			user_info_after = get_user_info(client, headers, user_info_url)
-			return True, user_info_before, user_info_after
+			success = bool(user_info_after and user_info_after.get('success'))
+			if success:
+				print(f'[SUCCESS] {account_name}: Automatic check-in confirmed by user info request')
+			else:
+				print(f'[FAILED] {account_name}: Automatic check-in could not be confirmed')
+			return success, user_info_before, user_info_after
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
 		return False, None, None
 	finally:
 		client.close()
+
+
+async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
+	"""失败时重新获取 WAF cookies、登录并签到，成功账号不会重复执行。"""
+	retry_config = RetryConfig.load_from_env()
+	result = (False, None, None)
+	for attempt in range(1, retry_config.max_attempts + 1):
+		try:
+			result = await check_in_account_once(account, account_index, app_config)
+		except Exception as e:
+			print(f'[FAILED] {account.get_display_name(account_index)}: Attempt failed ({type(e).__name__})')
+		if result[0]:
+			return result
+		if attempt < retry_config.max_attempts:
+			delay = min(retry_config.retry_delay * 2 ** (attempt - 1), 120)
+			print(
+				f'[RETRY] {account.get_display_name(account_index)}: Retrying in {delay}s (attempt {attempt + 1}/{retry_config.max_attempts})'
+			)
+			await asyncio.sleep(delay)
+	return result
 
 
 async def main():
@@ -501,7 +511,7 @@ async def main():
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
 	# 设置退出码
-	sys.exit(0 if success_count > 0 else 1)
+	sys.exit(0 if success_count == total_count else 1)
 
 
 def run_main():
