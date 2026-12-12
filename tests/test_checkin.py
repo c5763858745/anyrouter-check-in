@@ -57,7 +57,11 @@ def test_html_containing_success_is_not_a_success(provider):
 )
 def test_password_login(provider, account, payload, expected):
 	with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))) as client:
-		assert checkin.login_with_password(client, 'test', provider, account) == expected
+		if expected is None:
+			with pytest.raises(checkin.NonRetryableCheckInError):
+				checkin.login_with_password(client, 'test', provider, account)
+		else:
+			assert checkin.login_with_password(client, 'test', provider, account) == expected
 
 
 async def test_login_uses_same_browser_headers(provider, account):
@@ -149,7 +153,16 @@ async def test_waf_waits_for_cookies_after_navigation_timeout():
 	page.goto = AsyncMock(side_effect=PlaywrightTimeoutError('navigation timeout'))
 	context = MagicMock()
 	context.new_page = AsyncMock(return_value=page)
-	context.cookies = AsyncMock(side_effect=[[], [{'name': 'acw_tc', 'value': 'ready'}]])
+	context.cookies = AsyncMock(
+		side_effect=[
+			[],
+			[
+				{'name': 'acw_tc', 'value': 'ready'},
+				{'name': 'extra_waf_cookie', 'value': 'also-required'},
+				{'name': 'empty_cookie', 'value': ''},
+			],
+		]
+	)
 	context.close = AsyncMock()
 	playwright = MagicMock()
 	playwright.chromium.launch_persistent_context = AsyncMock(return_value=context)
@@ -158,7 +171,8 @@ async def test_waf_waits_for_cookies_after_navigation_timeout():
 	manager.__aexit__ = AsyncMock(return_value=False)
 	with patch('checkin.async_playwright', return_value=manager), patch('checkin.asyncio.sleep', new=AsyncMock()):
 		assert await checkin.get_waf_cookies_with_playwright('test', 'https://example.com/login', ['acw_tc']) == {
-			'acw_tc': 'ready'
+			'acw_tc': 'ready',
+			'extra_waf_cookie': 'also-required',
 		}
 	context.close.assert_awaited_once()
 	page.goto.assert_awaited_once_with('https://example.com/login', wait_until='domcontentloaded', timeout=30000)
@@ -176,3 +190,52 @@ async def test_waf_context_closes_when_page_creation_fails():
 	with patch('checkin.async_playwright', return_value=manager):
 		assert await checkin.get_waf_cookies_with_playwright('test', 'https://example.com/login', ['acw_tc']) is None
 	context.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize('status', [400, 401, 403, 404, 405, 422])
+def test_login_permanent_http_errors_are_not_retried(provider, account, status):
+	with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(status))) as client:
+		with pytest.raises(checkin.NonRetryableCheckInError, match=f'HTTP {status}'):
+			checkin.login_with_password(client, 'test', provider, account)
+
+
+async def test_html_login_stops_account_retry_and_closes_client(provider, account, monkeypatch):
+	monkeypatch.setenv('CHECKIN_MAX_ATTEMPTS', '3')
+	requests = []
+
+	def handler(request):
+		requests.append(request)
+		return httpx.Response(200, text='<html>verification required</html>', headers={'Content-Type': 'text/html'})
+
+	client = httpx.Client(transport=httpx.MockTransport(handler))
+	with (
+		patch('checkin.prepare_cookies', new=AsyncMock(return_value={})),
+		patch('checkin.httpx.Client', return_value=client),
+		patch('checkin.asyncio.sleep', new=AsyncMock()) as sleep,
+	):
+		assert await checkin.check_in_account(account, 0, AppConfig(providers={'test': provider})) == (
+			False,
+			None,
+			None,
+		)
+	assert len(requests) == 1
+	sleep.assert_not_awaited()
+	assert client.is_closed
+
+
+@pytest.mark.parametrize(
+	'payload',
+	[
+		{'success': False, 'message': 'Too many requests, try again later'},
+		{'success': False, 'message': '操作频繁，请稍后重试'},
+	],
+)
+def test_temporary_business_login_error_can_retry(provider, account, payload):
+	with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))) as client:
+		assert checkin.login_with_password(client, 'test', provider, account) is None
+
+
+def test_temporary_http_login_error_can_retry(provider, account):
+	with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503))) as client:
+		with patch('utils.http.time.sleep'):
+			assert checkin.login_with_password(client, 'test', provider, account) is None

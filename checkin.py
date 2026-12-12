@@ -28,6 +28,10 @@ USER_AGENT = (
 )
 
 
+class NonRetryableCheckInError(Exception):
+	"""认证或接口格式错误，重复执行相同流程无法解决。"""
+
+
 def load_balance_hash():
 	"""加载余额hash"""
 	try:
@@ -83,9 +87,8 @@ async def get_waf_cookies_with_playwright(
 				deadline = monotonic() + 30
 				while True:
 					cookies = await context.cookies([login_url])
-					waf_cookies = {
-						c['name']: c['value'] for c in cookies if c['name'] in required_cookies and c['value']
-					}
+					# 必需名称用于判断 WAF 是否就绪，但保留站点签发的其他验证 cookies。
+					waf_cookies = {c['name']: c['value'] for c in cookies if c['value']}
 					missing = set(required_cookies) - waf_cookies.keys()
 					if not missing:
 						print(f'[SUCCESS] {account_name}: Got all {len(waf_cookies)} WAF cookies')
@@ -145,7 +148,7 @@ def login_with_password(client, account_name: str, provider_config, account: Acc
 	- 旧版 new-api：登录响应设置 session cookie（由 client 自动保存），并要求请求头携带用户 ID
 
 	Returns:
-		认证请求头字典；登录失败返回 None
+		认证请求头字典；临时错误返回 None；明确的认证或格式错误抛出 NonRetryableCheckInError
 	"""
 	print(f'[NETWORK] {account_name}: Logging in with username and password')
 
@@ -159,18 +162,32 @@ def login_with_password(client, account_name: str, provider_config, account: Acc
 			json={'username': account.username, 'password': account.password},
 			timeout=30,
 		)
-		if response.status_code != 200:
-			print(f'[FAILED] {account_name}: Login request returned HTTP {response.status_code}')
-			return None
+	except httpx.HTTPError as e:
+		print(f'[FAILED] {account_name}: Login request failed ({type(e).__name__})')
+		return None
+	if response.status_code in {400, 401, 403, 404, 405, 422}:
+		raise NonRetryableCheckInError(
+			f'Login rejected: HTTP {response.status_code}; check credentials, WAF and login API path'
+		)
+	if response.status_code != 200:
+		print(f'[FAILED] {account_name}: Login request returned HTTP {response.status_code}')
+		return None
+	try:
 		result = response.json()
-	except Exception as e:
-		print(f'[FAILED] {account_name}: Login request failed - {str(e)[:50]}...')
-		return None
-
-	if not isinstance(result, dict) or result.get('success') is not True:
-		message = result.get('message', '') if isinstance(result, dict) else 'Invalid response format'
-		print(f'[FAILED] {account_name}: Login failed - HTTP {response.status_code} {message}')
-		return None
+	except ValueError as e:
+		content_type = response.headers.get('content-type', 'unknown').split(';')[0]
+		raise NonRetryableCheckInError(
+			f'Login returned non-JSON (HTTP {response.status_code}, {content_type}); '
+			'possible WAF page or changed login API. Stopping repeated login attempts'
+		) from e
+	if not isinstance(result, dict):
+		raise NonRetryableCheckInError('Login returned an invalid JSON structure; check the login API path')
+	if result.get('success') is not True:
+		message = str(result.get('message') or 'Unknown login error')
+		if any(keyword in message.lower() for keyword in ['too many', 'rate limit', 'try again', '频繁', '稍后']):
+			print(f'[FAILED] {account_name}: Temporary login error: {message}')
+			return None
+		raise NonRetryableCheckInError(f'Login failed: {message}')
 
 	print(f'[SUCCESS] {account_name}: Login successful')
 
@@ -329,6 +346,8 @@ async def check_in_account_once(account: AccountConfig, account_index: int, app_
 				print(f'[FAILED] {account_name}: Automatic check-in could not be confirmed')
 			return success, user_info_before, user_info_after
 
+	except NonRetryableCheckInError:
+		raise
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
 		return False, None, None
@@ -342,7 +361,14 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	result = (False, None, None)
 	for attempt in range(1, retry_config.max_attempts + 1):
 		try:
+			started_at = monotonic()
 			result = await check_in_account_once(account, account_index, app_config)
+			print(
+				f'[INFO] {account.get_display_name(account_index)}: Attempt {attempt} finished in {monotonic() - started_at:.1f}s'
+			)
+		except NonRetryableCheckInError as e:
+			print(f'[FAILED] {account.get_display_name(account_index)}: {e}; no account retry')
+			return False, None, None
 		except Exception as e:
 			print(f'[FAILED] {account.get_display_name(account_index)}: Attempt failed ({type(e).__name__})')
 		if result[0]:
